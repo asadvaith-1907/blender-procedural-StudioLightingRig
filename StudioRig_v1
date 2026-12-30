@@ -1,0 +1,481 @@
+import bpy
+from dataclasses import dataclass
+from mathutils import Vector
+from bpy.props import BoolProperty, FloatProperty, FloatVectorProperty, PointerProperty
+from math import cos, sin, pi
+
+
+# Change this one value later to control framing.
+CAMERA_DISTANCE_MULTIPLIER = 2.5
+CAMERA_LENS_MM = 50.0
+
+GENERATED_COLLECTION_NAME = "StudioRig_Generated"
+STUDIO_SHELL_NAME = "StudioRig_StudioShell"
+STUDIO_MATERIAL_NAME = "Studio_White"
+
+STUDIO_MIN_RADIUS_MULTIPLIER = 1.6
+CAMERA_CLEARANCE_MULTIPLIER = 0.6
+STUDIO_HEIGHT_MULTIPLIER = 2.0
+
+STUDIO_RADIAL_SEGMENTS = 96
+STUDIO_CORNER_SEGMENTS = 8
+STUDIO_CORNER_RADIUS_MULTIPLIER = 0.3
+
+
+@dataclass(frozen=True)
+class TargetBounds:
+    """Measurements that studio and lights will use."""
+
+    center: Vector
+    dimensions: Vector
+    ground_point: Vector
+    scale_s: float
+
+
+
+
+
+def get_target_bounds(context, obj):
+    """Return modifier-aware, world-space bounds for a mesh object."""
+
+    depsgraph = context.evaluated_depsgraph_get()
+    evaluated_obj = obj.evaluated_get(depsgraph)
+
+    world_corners = []
+
+    for corner in evaluated_obj.bound_box:
+        world_corner = evaluated_obj.matrix_world @ Vector(corner)
+        world_corners.append(world_corner)
+
+    minimum = Vector((
+        min(corner.x for corner in world_corners),
+        min(corner.y for corner in world_corners),
+        min(corner.z for corner in world_corners),
+    ))
+
+    maximum = Vector((
+        max(corner.x for corner in world_corners),
+        max(corner.y for corner in world_corners),
+        max(corner.z for corner in world_corners),
+    ))
+
+    dimensions = maximum - minimum
+    center = (minimum + maximum) * 0.5
+    ground_point = Vector((center.x, center.y, minimum.z))
+
+    scale_s = max(dimensions.x, dimensions.y, dimensions.z)
+
+    return TargetBounds(
+        center=center,
+        dimensions=dimensions,
+        ground_point=ground_point,
+        scale_s=scale_s,
+    )
+
+
+
+
+
+def get_or_create_generated_collection(scene):
+    collection = bpy.data.collections.get(GENERATED_COLLECTION_NAME)
+
+    if collection is None:
+        collection = bpy.data.collections.new(GENERATED_COLLECTION_NAME)
+        scene.collection.children.link(collection)
+
+    return collection
+
+
+
+
+
+def move_to_generated_collection(obj, collection):
+    """Ensure a generated object belongs only to the Studio Rig collection."""
+
+    if collection not in obj.users_collection:
+        collection.objects.link(obj)
+
+    for owner_collection in list(obj.users_collection):
+        if owner_collection != collection:
+            owner_collection.objects.unlink(obj)
+
+
+
+
+
+
+def create_camera(context, bounds):
+    """Create one rig camera and scale its distance from S."""
+
+    camera_name = "StudioRig_Camera"
+    camera = bpy.data.objects.get(camera_name)
+
+    if camera is None:
+        camera_data = bpy.data.cameras.new(camera_name)
+        camera = bpy.data.objects.new(camera_name, camera_data)
+        collection = get_or_create_generated_collection(context.scene)
+        collection.objects.link(camera)
+
+    cam_distance = bounds.scale_s * CAMERA_DISTANCE_MULTIPLIER
+
+    # This first version assumes the object's front faces -Y.
+    camera.location = bounds.center + Vector((0.0, -cam_distance, 0.0))
+
+    direction_to_target = bounds.center - camera.location
+    camera.rotation_euler = direction_to_target.to_track_quat("-Z","Y",).to_euler()
+
+    camera.data.lens = CAMERA_LENS_MM
+    context.scene.camera = camera
+    
+    collection = get_or_create_generated_collection(context.scene)
+    move_to_generated_collection(camera, collection)
+
+    return camera, cam_distance
+
+
+
+
+
+
+def get_or_create_studio_material():
+    material = bpy.data.materials.get(STUDIO_MATERIAL_NAME)
+
+    if material is None:
+        material = bpy.data.materials.new(STUDIO_MATERIAL_NAME)
+
+    material.use_nodes = True
+    material.diffuse_color = (0.58, 0.58, 0.58, 1.0)
+
+    principled = material.node_tree.nodes.get("Principled BSDF")
+
+    if principled is not None:
+        principled.inputs["Base Color"].default_value = (
+            0.58,
+            0.58,
+            0.58,
+            1.0,
+        )
+        principled.inputs["Roughness"].default_value = 0.48
+
+    return material
+
+
+
+def build_studio_shell_mesh(name, radius, height, corner_radius):
+    """Create an open-top cylinder with a smooth interior floor-to-wall curve."""
+
+    profile = [(radius - corner_radius, 0.0)]
+
+    for index in range(1, STUDIO_CORNER_SEGMENTS + 1):
+        angle = (pi * 0.5) * (index / STUDIO_CORNER_SEGMENTS)
+
+        profile_radius = (
+            radius - corner_radius + corner_radius * sin(angle)
+        )
+        profile_height = corner_radius * (1.0 - cos(angle))
+
+        profile.append((profile_radius, profile_height))
+
+    # Final ring: top edge. No top face is added.
+    profile.append((radius, height))
+
+    vertices = []
+
+    for profile_radius, profile_height in profile:
+        for segment in range(STUDIO_RADIAL_SEGMENTS):
+            angle = (2.0 * pi * segment) / STUDIO_RADIAL_SEGMENTS
+
+            vertices.append((
+                profile_radius * cos(angle),
+                profile_radius * sin(angle),
+                profile_height,
+            ))
+
+    faces = []
+
+    # Flat interior floor. Its normal faces upward.
+    faces.append(list(range(STUDIO_RADIAL_SEGMENTS)))
+
+    # Curved corner and vertical wall. Their normals face inward.
+    for ring_index in range(len(profile) - 1):
+        lower_start = ring_index * STUDIO_RADIAL_SEGMENTS
+        upper_start = (ring_index + 1) * STUDIO_RADIAL_SEGMENTS
+
+        for segment in range(STUDIO_RADIAL_SEGMENTS):
+            next_segment = (segment + 1) % STUDIO_RADIAL_SEGMENTS
+
+            faces.append((
+                lower_start + segment,
+                upper_start + segment,
+                upper_start + next_segment,
+                lower_start + next_segment,
+            ))
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(vertices, [], faces)
+    mesh.update()
+
+    # Keep the floor flat; smooth only the wall and curved transition.
+    for polygon in mesh.polygons:
+        polygon.use_smooth = polygon.index != 0
+
+    return mesh
+
+
+
+
+
+def update_studio_shell(context, bounds):
+    collection = get_or_create_generated_collection(context.scene)
+
+    camera_distance = bounds.scale_s * CAMERA_DISTANCE_MULTIPLIER
+
+    minimum_studio_radius = (
+        bounds.scale_s * STUDIO_MIN_RADIUS_MULTIPLIER
+    )
+
+    camera_safe_radius = (
+        camera_distance
+        + bounds.scale_s * CAMERA_CLEARANCE_MULTIPLIER
+    )
+
+    studio_radius = max(minimum_studio_radius, camera_safe_radius)
+    studio_height = bounds.scale_s * STUDIO_HEIGHT_MULTIPLIER
+
+    corner_radius = min(
+        bounds.scale_s * STUDIO_CORNER_RADIUS_MULTIPLIER,
+        studio_radius * 0.25,
+        studio_height * 0.25,
+    )
+
+    new_mesh = build_studio_shell_mesh(
+        "StudioRig_StudioShellMesh",
+        studio_radius,
+        studio_height,
+        corner_radius,
+    )
+
+    shell = bpy.data.objects.get(STUDIO_SHELL_NAME)
+
+    if shell is None:
+        shell = bpy.data.objects.new(STUDIO_SHELL_NAME, new_mesh)
+        collection.objects.link(shell)
+    else:
+        old_mesh = shell.data
+        shell.data = new_mesh
+
+        if old_mesh.users == 0:
+            bpy.data.meshes.remove(old_mesh)
+
+    move_to_generated_collection(shell, collection)
+
+    shell.location = (
+        bounds.center.x,
+        bounds.center.y,
+        bounds.ground_point.z,
+    )
+
+    shell["studio_rig_role"] = "studio_shell"
+
+    material = get_or_create_studio_material()
+    shell.data.materials.clear()
+    shell.data.materials.append(material)
+
+    return shell, studio_radius, studio_height
+
+
+
+
+
+
+class StudioRigProperties(bpy.types.PropertyGroup):
+    """Stores the latest target analysis for display and later rig generation."""
+
+    has_bounds: BoolProperty(default=False)
+
+    center: FloatVectorProperty(
+        name="Center",
+        size=3,
+        subtype="TRANSLATION",
+    )
+
+    dimensions: FloatVectorProperty(
+        name="Dimensions",
+        size=3,
+        subtype="XYZ",
+    )
+
+    ground_point: FloatVectorProperty(
+        name="Ground Point",
+        size=3,
+        subtype="TRANSLATION",
+    )
+
+    scale_s: FloatProperty(
+        name="Scale S",
+        default=0.0,
+        min=0.0,
+        unit="LENGTH",
+    )
+
+
+
+
+class STUDIO_RIG_OT(bpy.types.Operator):
+    """Analyze the active mesh and create a scaled camera."""
+
+    bl_idname = "studio_rig.create_camera"
+    bl_label = "Create Camera"
+
+    def execute(self, context):
+        active_object = context.active_object
+
+        if active_object is None:
+            self.report({"ERROR"}, "No object selected")
+            return {"CANCELLED"}
+
+        if active_object.type != "MESH":
+            self.report({"ERROR"}, "Active object must be a mesh")
+            return {"CANCELLED"}
+
+        bounds = get_target_bounds(context, active_object)
+        camera, cam_distance = create_camera(context, bounds)
+
+        settings = context.scene.studio_rig_settings
+        settings.center = bounds.center
+        settings.dimensions = bounds.dimensions
+        settings.ground_point = bounds.ground_point
+        settings.scale_s = bounds.scale_s
+        settings.has_bounds = True
+
+        self.report(
+            {"INFO"},
+            f"S = {bounds.scale_s:.3f} m | Camera distance = {cam_distance:.3f} m",
+        )
+
+        return {"FINISHED"}
+
+
+
+
+
+class STUDIO_RIG_OT_studio_shell(bpy.types.Operator):
+    """Create or update the scalable studio shell around the active mesh."""
+
+    bl_idname = "studio_rig.create_studio_shell"
+    bl_label = "Create / Update Studio Shell"
+
+    def execute(self, context):
+        active_object = context.active_object
+
+        if active_object is None:
+            self.report({"ERROR"}, "No object selected")
+            return {"CANCELLED"}
+
+        if active_object.type != "MESH":
+            self.report({"ERROR"}, "Active object must be a mesh")
+            return {"CANCELLED"}
+
+        bounds = get_target_bounds(context, active_object)
+
+        shell, studio_radius, studio_height = update_studio_shell(context,bounds)
+
+        settings = context.scene.studio_rig_settings
+        settings.center = bounds.center
+        settings.dimensions = bounds.dimensions
+        settings.ground_point = bounds.ground_point
+        settings.scale_s = bounds.scale_s
+        settings.has_bounds = True
+
+        self.report(
+            {"INFO"},
+            (
+                f"Studio shell created: "
+                f"radius {studio_radius:.2f} m, "
+                f"height {studio_height:.2f} m"
+            ),
+        )
+
+        return {"FINISHED"}
+
+
+
+
+
+class STUDIO_RIG_PT_bounds_camera(bpy.types.Panel):
+    bl_idname = "STUDIO_RIG_PT_bounds_camera"
+    bl_label = "Studio Rig: Bounds & Camera"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Studio Rig"
+
+    def draw(self, context):
+        layout = self.layout
+        settings = context.scene.studio_rig_settings
+
+        layout.label(text="Step 2: Target Bounds")
+        layout.label(text=f"Distance = S × {CAMERA_DISTANCE_MULTIPLIER}")
+        layout.operator("studio_rig.create_camera", icon="CUBE")
+        
+        layout.separator()
+        layout.label(text="Step 3: Studio Backdrop")
+        layout.operator("studio_rig.create_studio_shell", icon="MESH_CYLINDER")
+        
+        if settings.has_bounds:
+            box = layout.box()
+            box.label(text="Latest Analysis")
+
+            box.label(
+                text=(
+                    f"Center: "
+                    f"({settings.center[0]:.3f}, "
+                    f"{settings.center[1]:.3f}, "
+                    f"{settings.center[2]:.3f})"
+                )
+            )
+
+            box.label(
+                text=(
+                    f"Dimensions: "
+                    f"({settings.dimensions[0]:.3f}, "
+                    f"{settings.dimensions[1]:.3f}, "
+                    f"{settings.dimensions[2]:.3f})"
+                )
+            )
+
+            box.label(
+                text=(
+                    f"Ground Point: "
+                    f"({settings.ground_point[0]:.3f}, "
+                    f"{settings.ground_point[1]:.3f}, "
+                    f"{settings.ground_point[2]:.3f})"
+                )
+            )
+
+            box.label(text=f"S: {settings.scale_s:.3f} m")
+
+
+classes = (
+    StudioRigProperties,
+    STUDIO_RIG_OT,
+    STUDIO_RIG_OT_studio_shell,
+    STUDIO_RIG_PT_bounds_camera,
+)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+        
+    bpy.types.Scene.studio_rig_settings = PointerProperty(type=StudioRigProperties)
+
+
+def unregister():
+    del bpy.types.Scene.studio_rig_settings
+    
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    register()
